@@ -1,7 +1,8 @@
-"""Vanilla FlashAttention-2 GQA causal fwd. kernel for SM86 with single-stage loads only (i.e. no pipelining).
+"""Vanilla FlashAttention-2 GQA causal fwd. kernel with single-stage loads only (i.e. no pipelining).
 - Q/O of shape [batch, seq. length, query heads, head dim.] in bfloat16.
 - K/V of shape [batch, seq. length, K/V heads, head dim.] in bfloat16.
 Uses query tiles of shape [M = 64, K = 128] and key/value tiles of shape [N = 64, K = 128].
+Launches threadblocks across batches, query heads, and sequence length dimensions.
 
 Expects following conditions:
 - Key/value tile-N must evenly divide query tile-M.
@@ -10,10 +11,13 @@ Expects following conditions:
 - Key/value tile-N must be divisible by 16 due to tensor core inst.
 - Query tile M and key/value tile N must both evenly divide sequence length.
 """
+
 import torch
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
+
+from utils.bench import benchmark
 
 B = 16
 H_Q = 64  # query heads
@@ -163,12 +167,11 @@ def kernel(
     cute.arch.cp_async_commit_group()
     cute.arch.cp_async_wait_group(0)
     cute.arch.sync_threads()
-    for k_block in cutlass.range_constexpr(H_D // 16):
-        cute.copy(
-            s2r_tiled_copy_Q,
-            tPsQ_copy[None, None, k_block],
-            tPrQ_copy[None, None, k_block],
-        )
+    cute.copy(
+        s2r_tiled_copy_Q,
+        tPsQ_copy,
+        tPrQ_copy,
+    )
     kv_iters_full = bidz * (BLOCK_Q // BLOCK_K)  # BLOCK_K must divide BLOCK_Q
     kv_iters_masked = (bidz + 1) * (BLOCK_Q // BLOCK_K)
     for j in range(kv_iters_masked):
@@ -297,9 +300,7 @@ def call(q: cute.Tensor, k: cute.Tensor, v: cute.Tensor, o: cute.Tensor):
     sKV = cute.make_composed_layout(
         swizzle, 0, outer=cute.make_ordered_layout((BLOCK_K, H_D), order=(1, 0))
     )
-    mma_op = cute.nvgpu.warp.MmaF16BF16Op(
-        cute_dtype, cute.Float32, mma_inst
-    )
+    mma_op = cute.nvgpu.warp.MmaF16BF16Op(cute_dtype, cute.Float32, mma_inst)
     tiled_mma = cute.make_tiled_mma(
         mma_op,
         mma_tile,
@@ -341,8 +342,29 @@ def main():
         v.permute(0, 2, 1, 3),
         is_causal=True,
         enable_gqa=True,
-    ).permute(0, 2, 1, 3)    
+    ).permute(0, 2, 1, 3)
     torch.testing.assert_close(o.float(), o_sdpa.float(), atol=2e-2, rtol=2e-2)
+
+    q_dl = from_dlpack(q, assumed_align=16)
+    k_dl = from_dlpack(k, assumed_align=16)
+    v_dl = from_dlpack(v, assumed_align=16)
+    o_dl = from_dlpack(o, assumed_align=16)
+    kernel_res = benchmark(
+        lambda: compiled(q_dl, k_dl, v_dl, o_dl),
+        name="vanilla-fa2",
+    )
+    sdpa_res = benchmark(
+        lambda: torch.nn.functional.scaled_dot_product_attention(
+            q.permute(0, 2, 1, 3),
+            k.permute(0, 2, 1, 3),
+            v.permute(0, 2, 1, 3),
+            is_causal=True,
+            enable_gqa=True,
+        ),
+        name="vanilla-fa2-sdpa",
+    )
+    print(kernel_res, "\n")
+    print(sdpa_res)
 
 
 if __name__ == "__main__":
