@@ -1,6 +1,4 @@
-"""Decode attention kernel with 2-stage pipelining."""
-
-# TODO: fix head_dim=192 case, prevent local memory usage, support stages=3
+"""Decode GQA kernel with 2-stage pipelining."""
 
 import math
 
@@ -69,22 +67,15 @@ class GQADecodeNonSplitKV:
             g2s_tiled_copy_thr,
             cute.make_ordered_layout((1, 8), (1, 0)),
         )
-        # head_dim=128 -> b=3, m=3, s=4
-        # head_dim=192 -> b=3, m=3, s=3
-        # head_dim=256 -> b=3, m=3, s=5
-        swizzle_shift = int(math.log2(self.head_dim & -self.head_dim)) - 3
-        swizzle = cute.make_swizzle(b=3, m=3, s=swizzle_shift)
-        sQ = cute.make_composed_layout(
+        swizzle = cute.make_swizzle(b=3, m=3, s=3)
+        sQKV_atom = cute.make_composed_layout(
             swizzle,
             0,
-            outer=cute.make_ordered_layout((self.tile_q, self.head_dim), order=(1, 0)),
+            outer=cute.make_ordered_layout((8, 64), order=(1, 0)),
         )
-        sKV = cute.make_composed_layout(
-            swizzle,
-            0,
-            outer=cute.make_ordered_layout(
-                (self.tile_k, self.head_dim, self.num_stages), order=(1, 0, 2)
-            ),
+        sQ = cute.tile_to_shape(sQKV_atom, (self.tile_q, self.head_dim), order=(1, 0))
+        sKV = cute.tile_to_shape(
+            sQKV_atom, (self.tile_k, self.head_dim, self.num_stages), order=(1, 0, 2)
         )
         mma_op = cute.nvgpu.warp.MmaF16BF16Op(self.dtype, cute.Float32, mma_inst)
         tiled_mma = cute.make_tiled_mma(
@@ -287,6 +278,7 @@ class GQADecodeNonSplitKV:
                     m, _ = tOcO[(0, i), j, k]
                     tOcO_pred[i, j, k] = m < self.group_size
 
+        tVsV.fill(0.0)
         cute.copy(tiled_copy_Q, tQgQ, tQsQ, pred=tQcQ_pred)
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
@@ -423,12 +415,12 @@ class GQADecodeNonSplitKV:
             cute.copy(
                 s2r_tiled_copy_V, tOsV_copy[None, None, None, read_stage], tOrV_copy
             )
-            if remaining == 0:
-                for m in cutlass.range_constexpr(cute.size(tOcV, mode=[0])):
-                    for n in cutlass.range_constexpr(tOcV.shape[2]):
-                        _, kv = tOcV[m, 0, n]  # convert to global coord space again
-                        if kv + j * self.tile_k >= kv_seq_len:
-                            tOrV[m, None, n].fill(0.0)
+            # if remaining == 0:
+            #     for m in cutlass.range_constexpr(cute.size(tOcV, mode=[0])):
+            #         for n in cutlass.range_constexpr(tOcV.shape[2]):
+            #             _, kv = tOcV[m, 0, n]  # convert to global coord space again
+            #             if kv + j * self.tile_k >= kv_seq_len:
+            #                 tOrV[m, None, n].fill(0.0)
             cute.gemm(tiled_mma, tOrO, tOrP, tOrV, tOrO)
 
             write_stage = read_stage
@@ -519,7 +511,7 @@ def run(head_dim: int, tile_k: int):
     compiled = cute.compile(
         GQADecodeNonSplitKV(config),
         *args,
-        # options="remarks{ptx}",
+        options="remarks{ptx}",
     )
     compiled(*args)
 
@@ -531,9 +523,26 @@ def run(head_dim: int, tile_k: int):
     torch.testing.assert_close(o.float(), o_flash_attn.float(), atol=2e-2, rtol=2e-2)
     print(f"head_dim={head_dim}, tile_k={tile_k}: passed")
 
+    kernel_res = benchmark(
+        lambda: compiled(*args),
+        name="gqa-decode",
+    )
+    flash_attn_bench = benchmark(
+        lambda: flash_attn_with_kvcache(
+            q, k_cache, v_cache, cache_seqlens=kv_seq_lens, num_splits=1
+        ),
+        name="flash-attn"
+    )
+    print(kernel_res)
+    print(flash_attn_bench)
+
 
 def main():
-    tests = ((128, 64), (256, 32))
+    tests = (
+        (128, 64),
+        (192, 32),
+        (256, 32)
+    )
     for head_dim, tile_k in tests:
         run(head_dim, tile_k)
 
