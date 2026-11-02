@@ -3,6 +3,7 @@
 import math
 import cutlass
 import cutlass.cute as cute
+from cuda.bindings.driver import CUstream
 
 from utils.config import GQADecodeConfig
 
@@ -44,6 +45,7 @@ class GQADecodeNonSplitKV:
         v: cute.Tensor,
         o: cute.Tensor,
         kv_seq_lens: cute.Tensor,
+        stream: CUstream,
     ):
         mma_inst = (16, 8, 16)
         mma_tile = (self.num_warps, 1, 1)
@@ -98,10 +100,7 @@ class GQADecodeNonSplitKV:
             g2s_tiled_copy,
             g2s_tiled_copy,
             tiled_mma,
-        ).launch(
-            grid=grid_dims,
-            block=block_dims,
-        )
+        ).launch(grid=grid_dims, block=block_dims, stream=stream)
 
     @cute.kernel
     def kernel(

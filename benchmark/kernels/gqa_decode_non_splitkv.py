@@ -13,15 +13,16 @@ MAX_LIMIT = 2048
 DTYPE = torch.bfloat16
 
 
-def run(head_dim: int, tile_k: int):
+def run(head_dim: int, tile_k: int, seq_len_min: int):
     batch = 4
-    kv_seq_lens = torch.tensor(
-        [1000, 2000, 1200, 1060], dtype=torch.int32, device="cuda"
+    cache_seqlens = torch.randint(
+        seq_len_min, MAX_LIMIT, (batch,), dtype=torch.int32, device="cuda"
     )  # exclusive
-    assert kv_seq_lens.max() <= MAX_LIMIT
+
+    assert cache_seqlens.max() <= MAX_LIMIT
     assert (
-        len(kv_seq_lens) == batch
-    ), f"expected {batch} KV cache sizes, got {len(kv_seq_lens)}"
+        len(cache_seqlens) == batch
+    ), f"expected {batch} KV cache sizes, got {len(cache_seqlens)}"
 
     k_cache = torch.randn(
         batch, MAX_LIMIT, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda"
@@ -30,6 +31,8 @@ def run(head_dim: int, tile_k: int):
         batch, MAX_LIMIT, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda"
     )
     q = torch.randn(batch, 1, N_QUERY_HEADS, head_dim, dtype=DTYPE, device="cuda")
+    # k = torch.randn(batch, 1, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda")
+    # v = torch.randn(batch, 1, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda")
     o = torch.empty(batch, 1, N_QUERY_HEADS, head_dim, dtype=DTYPE, device="cuda")
     q_packed = q.view(batch, N_KV_HEADS, N_QUERY_HEADS // N_KV_HEADS, head_dim)
     o_packed = o.view(batch, N_KV_HEADS, N_QUERY_HEADS // N_KV_HEADS, head_dim)
@@ -41,33 +44,70 @@ def run(head_dim: int, tile_k: int):
         num_stages=2,
         num_warps=4,
     )
-    args = (
-        from_dlpack(q_packed, assumed_align=16).mark_compact_shape_dynamic(mode=0),
-        from_dlpack(k_cache, assumed_align=16).mark_compact_shape_dynamic(mode=0),
-        from_dlpack(v_cache, assumed_align=16).mark_compact_shape_dynamic(mode=0),
-        from_dlpack(o_packed, assumed_align=16).mark_compact_shape_dynamic(mode=0),
-        from_dlpack(kv_seq_lens).mark_layout_dynamic(),
+    compile_args = (
+        cute.runtime.make_fake_compact_tensor(
+            dtype=cute.BFloat16,
+            shape=(
+                batch,
+                N_KV_HEADS,
+                N_QUERY_HEADS // N_KV_HEADS,
+                head_dim,
+            ),
+            stride_order=(3, 2, 1, 0),
+            assumed_align=16,
+        ),
+        cute.runtime.make_fake_compact_tensor(
+            cute.BFloat16,
+            (
+                batch,
+                MAX_LIMIT,
+                N_KV_HEADS,
+                head_dim,
+            ),
+            stride_order=(3, 2, 1, 0),
+            assumed_align=16,
+        ),
+        cute.runtime.make_fake_compact_tensor(
+            cute.BFloat16,
+            (
+                batch,
+                MAX_LIMIT,
+                N_KV_HEADS,
+                head_dim,
+            ),
+            stride_order=(3, 2, 1, 0),
+            assumed_align=16,
+        ),
+        cute.runtime.make_fake_compact_tensor(
+            cute.BFloat16,
+            (batch, N_KV_HEADS, N_QUERY_HEADS // N_KV_HEADS, head_dim),
+            stride_order=(3, 2, 1, 0),
+            assumed_align=16,
+        ),
+        cute.runtime.make_fake_compact_tensor(cute.Int32, (batch,)),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
     )
     compiled = cute.compile(
         GQADecodeNonSplitKV(config),
-        *args,
-        # options="remarks{ptx}",
+        *compile_args,
+        # options="remarks{ptx} --enable-tvm-ffi",
+        options="--enable-tvm-ffi",
     )
-    compiled(*args)
+    compiled(q_packed, k_cache, v_cache, o_packed, cache_seqlens)
 
     o_flash_attn = flash_attn_with_kvcache(
-        q, k_cache, v_cache, cache_seqlens=kv_seq_lens, num_splits=1
+        q, k_cache, v_cache, cache_seqlens=cache_seqlens, num_splits=1
     )
     torch.testing.assert_close(o.float(), o_flash_attn.float(), atol=2e-2, rtol=2e-2)
     print(f"head_dim={head_dim}, tile_k={tile_k}: passed")
 
     kernel_res = benchmark(
-        lambda: compiled(*args),
+        lambda: compiled(q_packed, k_cache, v_cache, o_packed, cache_seqlens),
         name="gqa-decode",
     )
     flash_attn_bench = benchmark(
         lambda: flash_attn_with_kvcache(
-            q, k_cache, v_cache, cache_seqlens=kv_seq_lens, num_splits=1
+            q, k_cache, v_cache, cache_seqlens=cache_seqlens, num_splits=1
         ),
         name="flash-attn",
     )
@@ -77,6 +117,7 @@ def run(head_dim: int, tile_k: int):
 
 
 if __name__ == "__main__":
+    cache_seqlen_min = 50  # cache_seqlens on [cache_seqlen_min, max_len) interval
     tests = ((64, 128), (128, 64), (192, 32), (256, 16))
     for head_dim, tile_k in tests:
-        run(head_dim, tile_k)
+        run(head_dim, tile_k, cache_seqlen_min)
