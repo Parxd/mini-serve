@@ -65,6 +65,18 @@ class GQADecodeNonSplitKV:
             g2s_tiled_copy_thr,
             cute.make_ordered_layout((1, 8), order=(1, 0)),
         )
+        kv_update_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128
+        )
+        kv_update_tv = cute.make_layout(
+            ((thr_per_head_dim, num_threads // thr_per_head_dim), 8),
+            stride=((8, 0), 1),
+        )
+        kv_update_tiled_copy = cute.make_tiled_copy(
+            kv_update_atom,
+            kv_update_tv,
+            (1, thr_per_head_dim * 8),
+        )
         swizzle = cute.make_swizzle(b=3, m=3, s=3)
         sQKV_atom = cute.make_composed_layout(
             swizzle,
@@ -103,6 +115,7 @@ class GQADecodeNonSplitKV:
             sKV,
             g2s_tiled_copy,
             g2s_tiled_copy,
+            kv_update_tiled_copy,
             tiled_mma,
         ).launch(grid=grid_dims, block=block_dims, stream=stream)
 
@@ -120,6 +133,7 @@ class GQADecodeNonSplitKV:
         sKV_layout: cute.ComposedLayout,
         tiled_copy_Q: cute.TiledCopy,
         tiled_copy_KV: cute.TiledCopy,
+        tiled_copy_kv_update: cute.TiledCopy,
         tiled_mma: cute.TiledMma,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -142,15 +156,11 @@ class GQADecodeNonSplitKV:
             coord=coord,
             proj=(None, 1, 1),
         )
-        gK_new = cute.local_tile(
-            mK[bidx, None, bidy, None], tiler=tiler, coord=coord, proj=(None, 1, 1)
-        )
-        gV_new = cute.local_tile(
-            mV[bidx, None, bidy, None], tiler=tiler, coord=coord, proj=(None, 1, 1)
-        )
         gO = cute.local_tile(
             mO[bidx, bidy, None, None], tiler=tiler, coord=coord, proj=(1, None, 1)
         )
+        gK_new = mK[bidx, None, bidy, None]
+        gV_new = mV[bidx, None, bidy, None]
         cache_seqlen = cache_seqlens[bidx]
 
         @cute.struct
@@ -205,12 +215,16 @@ class GQADecodeNonSplitKV:
         tVsV = tV.partition_D(sV)
 
         # cache update copy slices
-        tK_new = tK.partition_S(gK_new)
-        tV_new = tV.partition_S(gV_new)
-        tcKV_new = tK.partition_S(g_cKV_new)
+        tKV_new = tiled_copy_kv_update.get_slice(tidx)
+        tK_new_gK_new = tKV_new.partition_S(gK_new)
+        tK_new_gK_new = cute.make_tensor(tK_new_gK_new.iterator.align(16), tK_new_gK_new.layout)
+        tV_new_gV_new = tKV_new.partition_S(gV_new)
+        tV_new_gV_new = cute.make_tensor(tV_new_gV_new.iterator.align(16), tV_new_gV_new.layout)
+        tcKV_new = tK.partition_S(g_cKV_new)  # dst partitioning
         tcKV_new_pred = cute.make_rmem_tensor(
-            (1, tcKV_new[0, None, None].shape), dtype=cute.Boolean
+            (1, cute.size(tK_new_gK_new, mode=[2])), dtype=cute.Boolean
         )
+        tcKV_new_pred.fill(False)
 
         # MMA slices
         thr_mma = tiled_mma.get_slice(tidx)
@@ -272,27 +286,26 @@ class GQADecodeNonSplitKV:
         denom.fill(0.0)
 
         kv_tile_idx = 0
-        kv_tiles_total = cute.ceil_div(cache_seqlen, tiler[1])
-        local_new_pos = (cache_seqlen - 1) % tiler[1]  # pos. of new kv position
+        kv_tiles_total = cute.ceil_div(cache_seqlen + 1, tiler[1])
+        local_new_pos = cache_seqlen % tiler[1]  # local pos. of new kv
 
         # cache append
-        for i in cutlass.range_constexpr(tcKV_new_pred.shape[1][0]):
-            for j in cutlass.range_constexpr(tcKV_new_pred.shape[1][1]):
-                m, _ = tcKV_new[(0, 0), i, j]
-                tcKV_new_pred[0, (i, j)] = m == local_new_pos
-        cache_append_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128
-        )
+        thr_segment = 0
+        for i in cutlass.range_constexpr(tcKV_new.shape[1]):
+            m, _ = tcKV_new[(0, 0), i, 0]
+            if m == local_new_pos:
+                thr_segment = i
+                tcKV_new_pred.fill(True)
         cute.copy(
-            cache_append_atom,
-            tK_new[None, None, None, 0],
-            tKgK[None, None, None, kv_tiles_total - 1],
+            tiled_copy_kv_update,
+            tK_new_gK_new[None, 0, None],
+            tKgK[None, thr_segment, None, kv_tiles_total - 1],
             pred=tcKV_new_pred,
         )
         cute.copy(
-            cache_append_atom,
-            tV_new[None, None, None, 0],
-            tVgV[None, None, None, kv_tiles_total - 1],
+            tiled_copy_kv_update,
+            tV_new_gV_new[None, 0, None],
+            tVgV[None, thr_segment, None, kv_tiles_total - 1],
             pred=tcKV_new_pred,
         )
 
@@ -310,7 +323,7 @@ class GQADecodeNonSplitKV:
         for i in cutlass.range_constexpr(tKVcKV_pred.shape[1][0]):
             for j in cutlass.range_constexpr(tKVcKV_pred.shape[1][1]):
                 m, _ = tKVcKV[(0, 0), i, j, kv_tiles_total - 1]  # last tile predication
-                tKVcKV_pred[0, (i, j)] = m < cache_seqlen
+                tKVcKV_pred[0, (i, j)] = m <= cache_seqlen
 
         # R2G copy predications
         tOcO_pred = cute.make_rmem_tensor(
@@ -399,7 +412,7 @@ class GQADecodeNonSplitKV:
             if remaining == 0:
                 for m in cutlass.range_constexpr(cute.size(tPcP)):
                     _, col = tPcP[m]  # in (Tile K, Tile Q) coord-space, need to convert
-                    if col + j * self.tile_k >= cache_seqlen:
+                    if col + j * self.tile_k > cache_seqlen:
                         tPrP[m] = -cute.Float32.inf
 
             row_max_prev.store(row_max.load())

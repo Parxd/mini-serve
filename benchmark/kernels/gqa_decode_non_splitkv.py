@@ -20,20 +20,20 @@ def run(head_dim: int, tile_k: int, seq_len_min: int):
     cache_seqlens = torch.randint(
         seq_len_min, MAX_LIMIT, (batch,), dtype=torch.int32, device="cuda"
     )  # exclusive
-    cache_seqlens = torch.tensor([2, 2, 2, 2], dtype=torch.int32, device="cuda")  # debug
-    print(cache_seqlens)
 
     assert cache_seqlens.max() <= MAX_LIMIT
     assert (
         len(cache_seqlens) == batch
     ), f"expected {batch} KV cache sizes, got {len(cache_seqlens)}"
 
-    k_cache = torch.randn(
+    k_cache1 = torch.randn(
         batch, MAX_LIMIT, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda"
     )
-    v_cache = torch.randn(
+    v_cache1 = torch.randn(
         batch, MAX_LIMIT, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda"
     )
+    k_cache2 = k_cache1.clone()
+    v_cache2 = v_cache1.clone()
     q = torch.randn(batch, 1, N_QUERY_HEADS, head_dim, dtype=DTYPE, device="cuda")
     k = torch.randn(batch, 1, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda")
     v = torch.randn(batch, 1, N_KV_HEADS, head_dim, dtype=DTYPE, device="cuda")
@@ -119,21 +119,21 @@ def run(head_dim: int, tile_k: int, seq_len_min: int):
         # options="remarks{ptx} --enable-tvm-ffi",
         options="--enable-tvm-ffi",
     )
-    compiled(q_packed, k_cache, v_cache, k, v, o_packed, cache_seqlens)
+    compiled(q_packed, k_cache1, v_cache1, k, v, o_packed, cache_seqlens)
 
     o_flash_attn = flash_attn_with_kvcache(
-        q, k_cache, v_cache, k, v, cache_seqlens=cache_seqlens, num_splits=1
+        q, k_cache2, v_cache2, k, v, cache_seqlens=cache_seqlens, num_splits=1
     )
     torch.testing.assert_close(o.float(), o_flash_attn.float(), atol=2e-2, rtol=2e-2)
     print(f"head_dim={head_dim}, tile_k={tile_k}: passed")
 
     kernel_res = benchmark(
-        lambda: compiled(q_packed, k_cache, v_cache, k, v, o_packed, cache_seqlens),
+        lambda: compiled(q_packed, k_cache1, v_cache1, k, v, o_packed, cache_seqlens),
         name="gqa-decode",
     )
     flash_attn_bench = benchmark(
         lambda: flash_attn_with_kvcache(
-            q, k_cache, v_cache, k, v, cache_seqlens=cache_seqlens, num_splits=1
+            q, k_cache2, v_cache2, k, v, cache_seqlens=cache_seqlens, num_splits=1
         ),
         name="flash-attn",
     )
