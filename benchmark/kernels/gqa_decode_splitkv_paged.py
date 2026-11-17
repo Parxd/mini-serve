@@ -74,6 +74,7 @@ def run(head_dim: int, tile_k: int, seq_len_min: int):
         from_dlpack(v_cache1, assumed_align=16),
         from_dlpack(k, assumed_align=16),
         from_dlpack(v, assumed_align=16),
+        from_dlpack(o_packed, assumed_align=16),
         from_dlpack(block_table, assumed_align=16),
         from_dlpack(cache_seqlens, assumed_align=16),
         from_dlpack(workspace, assumed_align=16),

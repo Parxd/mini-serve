@@ -124,20 +124,40 @@ class GQADecodeSplitKVPaged:
             tiled_mma,
         ).launch(grid=attn_grid_dim, block=attn_block_dim)
 
-
         # --- reduction kernel ---
-        
-        reduc_grid_dim = (
-            q.shape[0],
-            k.shape[2],
-            1
-        )  # (batch, KV head, 1)
-        reduc_block_dim = (self.head_dim // 4 * self.group_size, 1, 1)
-        self.reduc_kernel(
+        reduce_copy_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            copy_internal_type=cute.Float32,
+            num_bits_per_copy=cute.Float32.width * 4,
+            load_cache_mode=cute.nvgpu.LoadCacheMode.STREAMING,
+        )
+        reduce_tiled_copy = cute.make_tiled_copy_tv(
+            reduce_copy_atom,
+            thr_layout=cute.make_ordered_layout(
+                (self.group_size, self.head_dim // 4), order=(1, 0)
+            ),
+            val_layout=cute.make_ordered_layout((1, 4), order=(1, 0)),
+        )
+        lse_tiled_copy = cute.make_tiled_copy(
+            atom=cute.make_copy_atom(
+                cute.nvgpu.CopyG2ROp(),
+                copy_internal_type=cute.Float32,
+                num_bits_per_copy=cute.Float32.width,
+                load_cache_mode=cute.nvgpu.LoadCacheMode.STREAMING,
+            ),
+            # TODO: hardcoded for head_dim=64
+            layout_tv=cute.make_layout(((16, 8), 4), stride=((0, 4), 1)),
+            tiler_mn=(4, 8),
+        )
+        reduce_grid_dim = (q.shape[0], k.shape[2], 1)  # (batch, KV head, 1)
+        reduce_block_dim = (self.head_dim // 4 * self.group_size, 1, 1)
+        self.reduce_kernel(
             o,
             workspace,
             lse_workspace,
-        ).launch(reduc_grid_dim, reduc_block_dim)
+            reduce_tiled_copy,
+            lse_tiled_copy,
+        ).launch(grid=reduce_grid_dim, block=reduce_block_dim)
 
     @cute.kernel
     def attn_kernel(
@@ -165,9 +185,21 @@ class GQADecodeSplitKVPaged:
         g_lse_workspace = lse_workspace[bidx, bidy, bidz, None]
         cache_seqlen = cache_seqlens[bidx]
         tiles_per_block = mK_cache.shape[1] // self.tile_k
-        kv_tiles_total = cute.ceil_div(
-            cache_seqlen + 1, self.tile_k * self.num_splits
-        )  # tiles per bidz
+
+        num_tiles = cute.ceil_div(cache_seqlen, tiler[1])
+        tiles_per_split = num_tiles // self.num_splits
+        remaining_tiles_per_split = num_tiles % self.num_splits
+        kv_tiles_total = tiles_per_split + int(bidz < remaining_tiles_per_split)
+
+        # tile_start = bidz * tiles_per_split + min(bidz, remaining_tiles_per_split)
+        if bidz < remaining_tiles_per_split:
+            tile_start = bidz * tiles_per_split + 1
+        else:
+            tile_start = (tiles_per_split + 1) * remaining_tiles_per_split + (
+                bidz - remaining_tiles_per_split
+            ) * tiles_per_split
+        tile_end = tile_start + kv_tiles_total - 1
+
         thr_QKV = g2s_tiled_copy.get_slice(tidx)
 
         @cute.struct
@@ -314,7 +346,6 @@ class GQADecodeSplitKVPaged:
             tKsK = tiled_copy_slice.partition_D(sK)
             tVgV = tiled_copy_slice.partition_S(gV)
             tVsV = tiled_copy_slice.partition_D(sV)
-            tVsV.fill(0.0)
 
             if kv_pred is None:
                 cute.copy(tiled_copy, tKgK, tKsK[None, None, None, pipe])
@@ -326,6 +357,9 @@ class GQADecodeSplitKVPaged:
                 cute.arch.cp_async_commit_group()
                 cute.copy(tiled_copy, tVgV, tVsV[None, None, None, pipe], pred=kv_pred)
                 cute.arch.cp_async_commit_group()
+
+        tVsV = thr_QKV.partition_D(sV)
+        tVsV.fill(0.0)
 
         pipe = 0
         if kv_tiles_total > 1:
@@ -380,8 +414,6 @@ class GQADecodeSplitKVPaged:
         curr_max.fill(-cute.Float.inf)
 
         # mainloop
-        tile_start = bidz * kv_tiles_total
-        tile_end = bidz * kv_tiles_total + kv_tiles_total - 1
         for tile in range(tile_start, tile_end + 1):
             if tile + 1 < tile_end:  # normal--if next tile isn't last
                 copy_kv_tile(
@@ -417,6 +449,7 @@ class GQADecodeSplitKVPaged:
                     tKVpKV,
                 )
 
+            tPrP.fill(0.0)
             cute.copy(s2r_tiled_copy_K, tPsK_copy[None, None, None, pipe], tPrK_copy)
             cute.gemm(tiled_mma, tPrP, tPrQ, tPrK, tPrP)
 
@@ -455,7 +488,7 @@ class GQADecodeSplitKVPaged:
                         .load()
                         .reduce(
                             cute.ReductionOp.ADD,
-                            prev_max[frg_m, mma_m],
+                            0.0,
                             reduction_profile=1,
                         )
                     )
@@ -465,8 +498,8 @@ class GQADecodeSplitKVPaged:
                                 (prev_max[frg_m, mma_m] - curr_max[frg_m, mma_m])
                                 * exp_constant
                             )
-                            * norm[frg_m, mma_m]
                         )
+                        * norm[frg_m, mma_m]
                         + frg_sum
                     )
                     # rescale accumulator before PV
@@ -481,7 +514,7 @@ class GQADecodeSplitKVPaged:
                     )
 
             tPrP_bf16 = cute.make_rmem_tensor_like(tPrP, dtype=cute.BFloat16)
-            tPrP_bf16.store(tPrP.load().to(cute.BFloat16))
+            tPrP_bf16.store(tPrP.load().to(self.dtype))
             tOrP = cute.make_tensor(
                 iterator=tPrP_bf16.iterator,
                 layout=(
@@ -522,10 +555,11 @@ class GQADecodeSplitKVPaged:
         tLSEpLSE = cute.make_rmem_tensor(norm.shape[0], dtype=cute.Boolean)
         # not iterating over MMA_M here for brevity
         for i in cutlass.range_constexpr(tOcO.shape[0][1]):
-            m, _ = tOcO[(0, i), j, 0]
+            m, _ = tOcO[(0, i), 0, 0]
             tLSEpLSE[i] = m < self.group_size
         norm.store(
-            (cute.math.log2(norm.load()) / LOG2_E) + curr_max.load()
+            (cute.math.log2(norm.load()) / LOG2_E)
+            + (curr_max.load() * cute.math.rsqrt(cute.Float32(self.head_dim)))
         )  # reuse norm as LSE vector
         cute.copy(
             lse_tiled_copy,
@@ -535,7 +569,41 @@ class GQADecodeSplitKVPaged:
         )
 
     @cute.kernel
-    def reduc_kernel(
-        self, out, workspace, lse_workspace
+    def reduce_kernel(
+        self,
+        out: cute.Tensor,
+        workspace: cute.Tensor,
+        lse_workspace: cute.Tensor,
+        tiled_copy: cute.TiledCopy,
+        lse_tiled_copy: cute.TiledCopy,
     ):
-        ...
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, bidy, _ = cute.arch.block_idx()
+
+        gO = out[bidx, bidy, None, None]
+        gW = workspace[bidx, bidy, None, None, None]
+        gW = cute.make_tensor(
+            gW.iterator,
+            cute.make_layout(
+                (gW.shape[1], gW.shape[2], gW.shape[0]),
+                stride=(gW.stride[1], gW.stride[2], gW.stride[0]),
+            ),
+        )
+        gLSE = lse_workspace[bidx, bidy, None, None]
+
+        thr_copy = tiled_copy.get_slice(tidx)
+        thr_lse_copy = lse_tiled_copy.get_slice(tidx)
+
+        tWgW = thr_copy.partition_S(gW)
+        tLSEgLSE = thr_lse_copy.partition_S(gLSE)
+        tWrW = cute.make_rmem_tensor_like(tWgW)
+        tLSErLSE = cute.make_rmem_tensor_like(tLSEgLSE)
+
+        cute.copy(tiled_copy, tWgW, tWrW)
+        cute.copy(lse_tiled_copy, tLSEgLSE, tLSErLSE)
+
+        lse_max = tLSErLSE.load().reduce(
+            cute.ReductionOp.MAX, -cute.Float32.inf, reduction_profile=1
+        )
+        if not tidx and not bidx and not bidy:
+            cute.print_tensor(lse_workspace)
