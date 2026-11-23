@@ -83,6 +83,26 @@ def run(head_dim: int, tile_k: int, seq_len_min: int):
     kernel = cute.compile(GQADecodeSplitKVPaged(config), *args)
     kernel(*args)
 
+    o_flash_attn = flash_attn_with_kvcache(
+        q=q, k_cache=k_cache2, v_cache=v_cache2, cache_seqlens=cache_seqlens, block_table=block_table.to(torch.int32)
+    )
+    torch.testing.assert_close(o.float(), o_flash_attn.float(), atol=2e-2, rtol=2e-2)
+    print(f"head_dim={head_dim}, tile_k={tile_k}: passed")
+
+    kernel_res = benchmark(
+        lambda: kernel(*args),
+        name="gqa-decode",
+    )
+    flash_attn_bench = benchmark(
+        lambda: flash_attn_with_kvcache(
+            q=q, k_cache=k_cache2, v_cache=v_cache2, cache_seqlens=cache_seqlens, block_table=block_table.to(torch.int32)
+        ),
+        name="flash-attn",
+    )
+    print(kernel_res)
+    print(flash_attn_bench)
+    print("\n")
+
 
 if __name__ == "__main__":
     run(head_dim=64, tile_k=128, seq_len_min=100)
