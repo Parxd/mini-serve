@@ -105,4 +105,4 @@ def run(head_dim: int, tile_k: int, seq_len_min: int):
 
 
 if __name__ == "__main__":
-    run(head_dim=64, tile_k=128, seq_len_min=100)
+    run(head_dim=64, tile_k=64, seq_len_min=100)

@@ -266,7 +266,7 @@ class GQADecodeSplitKVPaged:
         cKV = cute.make_identity_tensor((tiler[1], tiler[2]))  # tile-local coordinates
         cP = cute.make_identity_tensor((tiler[0], tiler[1]))  # (tile_q, tile_k)
         tQcQ = thr_QKV.partition_S(cQO)
-        tKVcKV = thr_QKV.partition_S(cKV)
+        tKVcKV = thr_QKV.partition_S(cKV)   
         tPcP = thr_mma.partition_C(cP)
         tOcO = thr_mma.partition_C(cQO)
         tQpQ = cute.make_rmem_tensor(
@@ -343,12 +343,10 @@ class GQADecodeSplitKVPaged:
 
             if kv_pred is None:
                 cute.copy(tiled_copy, tKgK, tKsK[None, None, None, pipe])
-                cute.arch.cp_async_commit_group()
                 cute.copy(tiled_copy, tVgV, tVsV[None, None, None, pipe])
                 cute.arch.cp_async_commit_group()
             else:
                 cute.copy(tiled_copy, tKgK, tKsK[None, None, None, pipe], pred=kv_pred)
-                cute.arch.cp_async_commit_group()
                 cute.copy(tiled_copy, tVgV, tVsV[None, None, None, pipe], pred=kv_pred)
                 cute.arch.cp_async_commit_group()
 
@@ -393,8 +391,7 @@ class GQADecodeSplitKVPaged:
             )
         else:
             cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(1)  # leave gV -> sV pending
+        cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
         cute.copy(s2r_tiled_copy_Q, tPsQ_copy, tPrQ_copy)
 
@@ -448,7 +445,6 @@ class GQADecodeSplitKVPaged:
                     tKVpKV,
                 )
             else:
-                cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_commit_group()
 
             tPrP.fill(0.0)
@@ -525,13 +521,10 @@ class GQADecodeSplitKVPaged:
                     tPrP.shape[2] // 2,
                 ),
             )  # does this view guarantee we're mapping the right modes?
-
-            cute.arch.cp_async_wait_group(2)  # wait for gV -> sV
-            cute.arch.sync_threads()
             cute.copy(s2r_tiled_copy_V, tOsV_copy[None, None, None, pipe], tOrV_copy)
             cute.gemm(tiled_mma, tOrO, tOrP, tOrV, tOrO)
 
-            cute.arch.cp_async_wait_group(1)  # leave gV -> sV pending (next tile)
+            cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
             pipe ^= 1
 
