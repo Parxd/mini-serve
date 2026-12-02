@@ -79,16 +79,13 @@ class GQADecodeSplitKVPaged:
         lse_tiled_copy = cute.make_tiled_copy(
             lse_copy_atom, lse_copy_tv_lt, tiler_mn=(64,)
         )
-        base_sQKV_layout = cute.make_composed_layout(
+        base_sKV_layout = cute.make_composed_layout(
             inner=cute.make_swizzle(3, 3, 3),
             outer=cute.make_ordered_layout((8, 64), order=(1, 0)),
             offset=0,
         )
-        sQ_layout = cute.tile_to_shape(
-            base_sQKV_layout, (self.tile_q, self.head_dim), order=(1, 0)
-        )
         sKV_layout = cute.tile_to_shape(
-            base_sQKV_layout,
+            base_sKV_layout,
             (self.tile_k, self.head_dim, self.num_stages),
             order=(1, 0, 2),
         )
@@ -117,7 +114,6 @@ class GQADecodeSplitKVPaged:
             lse_workspace,
             block_table,
             cache_seqlens,
-            sQ_layout,
             sKV_layout,
             g2s_tiled_copy,
             lse_tiled_copy,
@@ -171,7 +167,6 @@ class GQADecodeSplitKVPaged:
         lse_workspace: cute.Tensor,
         block_table: cute.Tensor,
         cache_seqlens: cute.Tensor,
-        sQ_layout: cute.ComposedLayout,
         sKV_layout: cute.ComposedLayout,
         g2s_tiled_copy: cute.TiledCopy,
         lse_tiled_copy: cute.TiledCopy,
@@ -198,10 +193,7 @@ class GQADecodeSplitKVPaged:
         thr_QKV = g2s_tiled_copy.get_slice(tidx)
 
         @cute.struct
-        class SharedStorageQKV:
-            q: cute.struct.Align[
-                cute.struct.MemRange[self.dtype, cute.cosize(sQ_layout)], 16
-            ]
+        class SharedStorageKV:
             k: cute.struct.Align[
                 cute.struct.MemRange[self.dtype, cute.cosize(sKV_layout)], 16
             ]
@@ -210,10 +202,9 @@ class GQADecodeSplitKVPaged:
             ]
 
         smem = cutlass.memory.SmemAllocator()
-        storage = smem.allocate(SharedStorageQKV.size_in_bytes(), byte_alignment=16)
-        sQ = SharedStorageQKV(storage).q.get_tensor(sQ_layout)
-        sK = SharedStorageQKV(storage).k.get_tensor(sKV_layout)
-        sV = SharedStorageQKV(storage).v.get_tensor(sKV_layout)
+        storage = smem.allocate(SharedStorageKV.size_in_bytes(), byte_alignment=16)
+        sK = SharedStorageKV(storage).k.get_tensor(sKV_layout)
+        sV = SharedStorageKV(storage).v.get_tensor(sKV_layout)
         sVt = cute.composition(
             sV,
             cute.make_ordered_layout(
@@ -221,7 +212,12 @@ class GQADecodeSplitKVPaged:
             ),
         )
 
-        s2r_copy_atom_QK = cute.make_copy_atom(
+        g2r_copy_atom_Q = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            self.dtype,
+            load_cache_mode=cute.nvgpu.LoadCacheMode.STREAMING,
+        )
+        s2r_copy_atom_K = cute.make_copy_atom(
             cute.nvgpu.warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
             self.dtype,
         )
@@ -229,16 +225,23 @@ class GQADecodeSplitKVPaged:
             cute.nvgpu.warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4),
             self.dtype,
         )
-        s2r_tiled_copy_Q = cute.make_tiled_copy_A(s2r_copy_atom_QK, tiled_mma)
-        s2r_tiled_copy_K = cute.make_tiled_copy_B(s2r_copy_atom_QK, tiled_mma)
+        g2r_tiled_copy_Q = cute.make_tiled_copy_A(g2r_copy_atom_Q, tiled_mma)
+        s2r_tiled_copy_K = cute.make_tiled_copy_B(s2r_copy_atom_K, tiled_mma)
         s2r_tiled_copy_V = cute.make_tiled_copy_B(s2r_copy_atom_V, tiled_mma)
+
+        gQ = cute.local_tile(
+            mQ[bidx, bidy, None, None],
+            tiler=tiler,
+            coord=(0, None, 0),
+            proj=(1, None, 1),
+        )
 
         # MMA fragments: QK^T
         thr_mma = tiled_mma.get_slice(tidx)
-        tPsQ = thr_mma.partition_A(sQ)
+        tPgQ = thr_mma.partition_A(gQ)
         tPsK = thr_mma.partition_B(sK)
         tPsP = thr_mma.partition_shape_C((tiler[0], tiler[1]))
-        tPrQ = thr_mma.make_fragment_A(tPsQ)
+        tPrQ = thr_mma.make_fragment_A(tPgQ)
         tPrK = thr_mma.make_fragment_B(tPsK[None, None, None, 0])
         tPrP = thr_mma.make_fragment_C(tPsP)
 
@@ -249,11 +252,12 @@ class GQADecodeSplitKVPaged:
         tOrO = thr_mma.make_fragment_C(tOgO)
         tOrO.fill(0.0)
 
+        # G2R copy fragments
+        thr_Q = g2r_tiled_copy_Q.get_slice(tidx)
+        tPgQ_copy = thr_Q.partition_S(gQ)
         # S2R copy fragments
-        thr_Q = s2r_tiled_copy_Q.get_slice(tidx)
         thr_K = s2r_tiled_copy_K.get_slice(tidx)
         thr_V = s2r_tiled_copy_V.get_slice(tidx)
-        tPsQ_copy = thr_Q.partition_S(sQ)
         tPsK_copy = thr_K.partition_S(sK)
         tPrQ_copy = thr_Q.retile(tPrQ)
         tPrK_copy = thr_K.retile(tPrK)
@@ -266,11 +270,12 @@ class GQADecodeSplitKVPaged:
         cKV = cute.make_identity_tensor((tiler[1], tiler[2]))  # tile-local coordinates
         cP = cute.make_identity_tensor((tiler[0], tiler[1]))  # (tile_q, tile_k)
         tQcQ = thr_QKV.partition_S(cQO)
-        tKVcKV = thr_QKV.partition_S(cKV)   
+        tQcQ = thr_Q.partition_S(cQO)
+        tKVcKV = thr_QKV.partition_S(cKV)
         tPcP = thr_mma.partition_C(cP)
         tOcO = thr_mma.partition_C(cQO)
         tQpQ = cute.make_rmem_tensor(
-            (1, tQcQ.shape[1], tQcQ.shape[2]), dtype=cute.Boolean
+            (tQcQ.shape[0][1], tQcQ.shape[1], tQcQ.shape[2]), dtype=cute.Boolean
         )
         tOpO = cute.make_rmem_tensor(
             (tOcO.shape[0][1], tOcO.shape[1], tOcO.shape[2]), dtype=cute.Boolean
@@ -278,9 +283,11 @@ class GQADecodeSplitKVPaged:
         tKVpKV = cute.make_rmem_tensor(
             (1, tKVcKV.shape[1], tKVcKV.shape[2]), dtype=cute.Boolean
         )
-        for i in cutlass.range_constexpr(tQcQ.shape[1]):
-            m, _ = tQcQ[0, i, 0]
-            tQpQ[0, i, 0] = m < self.group_size
+        for i in cutlass.range_constexpr(tQcQ.shape[0][1][1]):
+            m, _ = tQcQ[
+                (0, (0, i, 0)), 0, 0
+            ]  # zero for "column" modes, invariant to row masking
+            tQpQ[(None, i, None), None, None].fill(m < self.group_size)
         for i in cutlass.range_constexpr(tKVcKV.shape[1]):
             m, _ = tKVcKV[0, i, 0]
             token = tile_end * tiler[1] + m
@@ -292,16 +299,7 @@ class GQADecodeSplitKVPaged:
                     tOpO[i, j, k] = m < self.group_size
 
         # one-time query load
-        gQ = cute.local_tile(
-            mQ[bidx, bidy, None, None],
-            tiler=tiler,
-            coord=(0, None, 0),
-            proj=(1, None, 1),
-        )
-        tQgQ = thr_QKV.partition_S(gQ)
-        tQsQ = thr_QKV.partition_D(sQ)
-        cute.copy(g2s_tiled_copy, tQgQ, tQsQ, pred=tQpQ)
-        cute.arch.cp_async_commit_group()
+        cute.copy(g2r_tiled_copy_Q, tPgQ_copy, tPrQ_copy, pred=tQpQ)
 
         @cute.jit
         def copy_kv_tile(
@@ -393,7 +391,6 @@ class GQADecodeSplitKVPaged:
             cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
-        cute.copy(s2r_tiled_copy_Q, tPsQ_copy, tPrQ_copy)
 
         exp_constant = LOG2_E * cute.math.rsqrt(cute.Float32(self.head_dim))
         norm = cute.make_rmem_tensor(
