@@ -1,9 +1,9 @@
 """PagedAttention."""
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
-from typing import List
+from typing import Dict, List
 import uuid
 
 import torch
@@ -12,8 +12,6 @@ import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 from transformers import AutoTokenizer
-
-
 
 MODEL_ID = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -58,8 +56,8 @@ class EngineV5:
         self.sin = emb.sin().to(torch.bfloat16)
 
         dtype_size = 2  # 16-bit dtypes
-        tokens_per_block = 128
-        cache_block_size = tokens_per_block * self.n_kv * self.head_dim * dtype_size
+        self.tokens_per_block = 128
+        cache_block_size = self.tokens_per_block * self.n_kv * self.head_dim * dtype_size
         cache_memory = self._alloc_device_memory(max_memory)
 
         self.cache_num_blocks = int(cache_memory // self.n_layers // 2 // cache_block_size)
@@ -67,7 +65,7 @@ class EngineV5:
             (
                 self.n_layers,
                 self.cache_num_blocks,
-                tokens_per_block,
+                self.tokens_per_block,
                 self.n_kv,
                 self.head_dim,
             ),
@@ -78,7 +76,7 @@ class EngineV5:
             (
                 self.n_layers,
                 self.cache_num_blocks,
-                tokens_per_block,
+                self.tokens_per_block,
                 self.n_kv,
                 self.head_dim,
             ),
@@ -160,60 +158,62 @@ class EngineV5:
 @dataclass
 class Request:
     id: uuid.uuid4
-    input_tokens: list[int]
-    output_tokens: list[int]
+    input_tokens: List[int]
+    output_tokens: List[int]
     is_complete: bool
 
 
-class PagedKVCache:
+class BlockManager:
     def __init__(
-        self, num_blocks, block_size, batch_size
+        self, num_blocks, block_size
     ):
-        self.max_batch_size = batch_size
         self.num_blocks = num_blocks
         self.block_size = block_size  # toks per block
-        self.block_table = [[] for _ in range(batch_size)]
+        self.block_table: Dict[Request, List] = dict()
         self.free_blocks = set([i for i in range(self.num_blocks)])
-        self.seq_lens = []
+        self.seq_lens: Dict[Request, int] = dict()
 
-    def allocate(self, sequence_id: int, num_tokens: int = 1):
-        if sequence_id < 0 or sequence_id >= self.max_batch_size:
-            raise RuntimeError(
-                f"Sequence index {sequence_id} exceeds batch size={self.max_batch_size}."
-            )
+    def requires_alloc(self, request: Request) -> bool:
+        if (self.seq_lens[request] + 1) % self.block_size == 0:
+            return 
 
-        if not len(self.free_blocks):
-            # preempt a lower-prio sequence in continuous batching
-            # can precompute we have available memory in static batching to avoid this
+    def allocate(self, request: Request):
+        if request in self.block_table:
+            # decoding
             pass
-        num_blocks = -(-num_tokens // self.block_size)
-        for _ in range(num_blocks):
-            block = self.free_blocks.pop()
-            self.block_table[sequence_id].append(block)
+        else:
+            num_blocks = -(-len(request.input_tokens) // self.block_size)
+            for _ in range(num_blocks):
+                # TODO: consider OOM case
+                blocks = self.block_table.get(request, [])
+                blocks.append(self.free_blocks.pop())
+                self.block_table[request] = blocks
+            self.seq_lens[request] = len(request.input_tokens)
 
-    def free(self, sequence_id: int):
-        # assumes ALL of a sequence's blocks are wiped on completion!
-        for block in self.block_table[sequence_id]:
+    def free(self, request: Request):
+        for block in self.block_table[request]:
             self.free_blocks.add(block)
-        self.block_table[sequence_id] = []
+        self.block_table[request].clear()  # fine for short sequences
 
 
 class Scheduler:
-    def __init__(self, max_batch_size: int):
+    def __init__(self, max_batch_size: int, cache_num_blocks: int, block_size: int):
         self.max_batch_size = max_batch_size
         self.queue = deque()
         self.batch: List[Request] = []
+        self.cache_manager = BlockManager(cache_num_blocks, block_size)
 
     def _fill_batch(self):
         while self.queue and len(self.batch) < self.max_batch_size:
-            self.batch.append(self.queue.popleft())
+            request = self.queue.popleft()
+            self.cache_manager.allocate(request)
 
     def step(self):
         self._fill_batch()
-        # engine forward logic...
-
+        if len(self.batch):
+            # engine forward logic...
+            pass
         # check EoS for each request (if EoS token emitted or reached max_context_size)
-        is_eos = []  # list of booleans, length=len(self.batch)
 
     def add_request(self, request: Request):
         self.queue.append(request)
@@ -227,7 +227,11 @@ engine = EngineV5(
     max_memory=0.95,
     max_batch_size=4,
 )
-scheduler = Scheduler(max_batch_size=4)
+scheduler = Scheduler(
+    max_batch_size=4,
+    num_blocks=engine.cache_num_blocks,
+    block_size=engine.tokens_per_block,
+)
 req1 = Request(uuid.uuid4(), [0], [], False)
 req2 = Request(uuid.uuid4(), [0], [], False)
 req3 = Request(uuid.uuid4(), [0], [], False)
